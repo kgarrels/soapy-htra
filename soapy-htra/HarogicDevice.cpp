@@ -24,6 +24,8 @@
 #include <cctype>
 #include <cstdio>
 #include <initializer_list>
+#include <map>
+#include <mutex>
 
 // Define constants for clarity
 #define RESOLTRIG 60e6  // Sample rate threshold for auto-selecting CS8
@@ -130,6 +132,36 @@ BootProfile_TypeDef makeBootProfile(const std::string& physicalInterface,
     return profile;
 }
 
+// USB discovery results kept for the life of the process. Every Device_Open
+// takes ~3 s, and SoapySDR::Device::make() runs findHarogic() again before
+// calling the constructor, which used to open the device twice more. With
+// this cache, creating a device that was just enumerated opens nothing; the
+// hardware is only opened when the stream is activated.
+struct UsbDeviceCacheEntry {
+    int index;
+    DeviceInfo_TypeDef info;
+    double nativeSampleRate;
+};
+
+std::mutex g_usbCacheMutex;
+std::map<std::string, UsbDeviceCacheEntry> g_usbCache; // key: serial
+
+bool lookupUsbCache(const std::string& serial, const int index, UsbDeviceCacheEntry& out)
+{
+    std::lock_guard<std::mutex> lock(g_usbCacheMutex);
+    const auto it = g_usbCache.find(serial);
+    if (it == g_usbCache.end()) return false;
+    if (index >= 0 && it->second.index != index) return false;
+    out = it->second;
+    return true;
+}
+
+void storeUsbCache(const std::string& serial, const UsbDeviceCacheEntry& entry)
+{
+    std::lock_guard<std::mutex> lock(g_usbCacheMutex);
+    g_usbCache[serial] = entry;
+}
+
 } // namespace
 
 SoapyHarogic::SoapyHarogic(const SoapySDR::Kwargs &args) :
@@ -171,11 +203,20 @@ SoapyHarogic::SoapyHarogic(const SoapySDR::Kwargs &args) :
 
     void* dev_tmp = nullptr;
     BootInfo_TypeDef binfo{};
+    double nativeSampleRate = 0.0; // set from the discovery cache when available
 
     if (_physical_interface == "USB") {
         BootProfile_TypeDef profile = makeBootProfile("USB", _ip_address, false);
 
-        if (!deviceArg.empty()) {
+        UsbDeviceCacheEntry cached{};
+        if (!_serial.empty() &&
+            lookupUsbCache(_serial, deviceArg.empty() ? -1 : _device_number, cached)) {
+            // Just enumerated in this process: no need to open the device.
+            _dev_index = cached.index;
+            _device_number = cached.index;
+            _dev_info = cached.info;
+            nativeSampleRate = cached.nativeSampleRate;
+        } else if (!deviceArg.empty()) {
             const int status = Device_Open(&dev_tmp, _device_number, &profile, &binfo);
             if (!deviceOpenSucceeded(status)) {
                 throw std::runtime_error("Harogic USB device " +
@@ -270,18 +311,29 @@ SoapyHarogic::SoapyHarogic(const SoapySDR::Kwargs &args) :
                   _physical_interface.c_str(),
                   deviceLocation.c_str());
 
-    // Query capabilities without holding the device open.
-    BootProfile_TypeDef profile = makeBootProfile(_physical_interface, _ip_address, false);
-    int status = Device_Open(&dev_tmp, _dev_index, &profile, &binfo);
-    if (!deviceOpenSucceeded(status)) {
-        throw std::runtime_error("Failed to open device to query capabilities, status=" +
-                                 std::to_string(status));
+    // Query capabilities without holding the device open (skipped when the
+    // discovery cache already has them).
+    if (nativeSampleRate <= 0.0) {
+        BootProfile_TypeDef profile = makeBootProfile(_physical_interface, _ip_address, false);
+        int status = Device_Open(&dev_tmp, _dev_index, &profile, &binfo);
+        if (!deviceOpenSucceeded(status)) {
+            throw std::runtime_error("Failed to open device to query capabilities, status=" +
+                                     std::to_string(status));
+        }
+
+        IQS_Profile_TypeDef default_profile;
+        IQS_ProfileDeInit(&dev_tmp, &default_profile);
+        nativeSampleRate = default_profile.NativeIQSampleRate_SPS;
+        Device_Close(&dev_tmp);
+        dev_tmp = nullptr;
+
+        if (_physical_interface == "USB") {
+            storeUsbCache(_serial, UsbDeviceCacheEntry{_dev_index, _dev_info, nativeSampleRate});
+        }
     }
 
-    IQS_Profile_TypeDef default_profile;
-    IQS_ProfileDeInit(&dev_tmp, &default_profile);
     for (int i = 0; i < 8; i++) {
-        _available_sample_rates.push_back(default_profile.NativeIQSampleRate_SPS / (double)(1 << i));
+        _available_sample_rates.push_back(nativeSampleRate / (double)(1 << i));
     }
     _sample_rate = _available_sample_rates[0];
     _rx_ports["External"] = ExternalPort;
@@ -291,7 +343,6 @@ SoapyHarogic::SoapyHarogic(const SoapySDR::Kwargs &args) :
     _rx_ports["SWR"] = SWR_Port;
     _rx_ports["INT"] = INT_Port;
     _antenna = "External";
-    Device_Close(&dev_tmp);
 }
 
 SoapyHarogic::~SoapyHarogic() {
@@ -701,7 +752,23 @@ static SoapySDR::KwargsList findHarogic(const SoapySDR::Kwargs &args) {
         BootInfo_TypeDef binfo{};
         const int requestedDevice = parseDeviceNumber(deviceArg, -1);
 
-        for (int i = 0; i < 128; i++) {
+        // A specific serial that was enumerated earlier in this process (e.g. by
+        // SoapySDR::Device::make(), which runs find before the constructor) is
+        // answered from the cache instead of reopening the device.
+        UsbDeviceCacheEntry cached{};
+        const bool cacheHit = !serialFilter.empty() &&
+                              lookupUsbCache(serialFilter, requestedDevice, cached);
+        if (cacheHit) {
+            SoapySDR::Kwargs dev_info;
+            dev_info["serial"] = serialFilter;
+            dev_info["label"] = "Harogic USB " + serialFilter;
+            dev_info["driver"] = "Harogic";
+            dev_info["interface"] = "USB";
+            dev_info["device"] = std::to_string(cached.index);
+            results.push_back(dev_info);
+        }
+
+        for (int i = 0; i < 128 && !cacheHit; i++) {
             if (requestedDevice >= 0 && i != requestedDevice) continue;
 
             binfo = {};
@@ -722,6 +789,12 @@ static SoapySDR::KwargsList findHarogic(const SoapySDR::Kwargs &args) {
                 dev_info["device"] = std::to_string(i);
                 results.push_back(dev_info);
             }
+
+            // The device is open anyway: remember what the constructor needs.
+            IQS_Profile_TypeDef defaultProfile;
+            IQS_ProfileDeInit(&dev, &defaultProfile);
+            storeUsbCache(serial, UsbDeviceCacheEntry{i, binfo.DeviceInfo,
+                                                      defaultProfile.NativeIQSampleRate_SPS});
 
             Device_Close(&dev);
             dev = nullptr;
