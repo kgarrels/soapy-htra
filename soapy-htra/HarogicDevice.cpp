@@ -716,13 +716,21 @@ void SoapyHarogic::_apply_settings() {
     SoapySDR_logf(SOAPY_SDR_INFO, "  - New Preamp State:     %s", (_profile.Preamplifier == AutoOn) ? "Auto" : "Off");
     SoapySDR_log(SOAPY_SDR_INFO, "------------------------------");
 
+    // Stop the trigger before reconfiguring. Reconfiguring a running stream
+    // while the device has already delivered a packet corrupts it: every
+    // following read returns APIRETVAL_ERROR_BusDataError (-9) and the RX
+    // thread stops. This hit e.g. a setFrequency() right after activateStream()
+    // at higher sample rates.
+    IQS_BusTriggerStop(&_dev_handle);
+
     IQS_StreamInfo_TypeDef info;
     int ret = IQS_Configuration(&_dev_handle, &_profile, &_profile, &info);
-    if (ret < 0) { 
+    if (ret < 0) {
+        // Keep streaming (with the previous settings) since the trigger was stopped above
         SoapySDR_logf(SOAPY_SDR_ERROR, "Failed to apply settings: %d", ret);
-        return;
+    } else {
+        _mtu = info.PacketSamples;
     }
-    _mtu = info.PacketSamples;
 
     ret = IQS_BusTriggerStart(&_dev_handle);
     if (ret < 0) {
